@@ -29,6 +29,11 @@
 #include <pthread.h>
 #endif
 
+#ifdef __ANDROID__
+#include "android_touch.h"
+#include <unistd.h>
+#endif
+
 #include "common_rtl.h"
 #include "host_report.h"
 #include "launcher.h"
@@ -139,6 +144,7 @@ typedef struct SdlHost {
   bool hidden;
   bool menu_chord_previous;
   bool escaped_fullscreen;
+  bool sram_enabled;
 #ifdef __APPLE__
   Dkc3Msu1 *msu1;
 #endif
@@ -408,6 +414,25 @@ static void PumpEvents(SdlHost *host) {
   while (SDL_PollEvent(&event)) {
     /* Window close is a host lifecycle event, even while the overlay consumes input. */
     if (event.type == SDL_QUIT) { host->running = false; continue; }
+#ifdef __ANDROID__
+    /* The phone may close a backgrounded app without warning: keep the
+     * cartridge save on disk before that can happen. */
+    if (event.type == SDL_APP_WILLENTERBACKGROUND ||
+        event.type == SDL_APP_TERMINATING) {
+      if (host->sram_enabled) RtlWriteSram();
+      continue;
+    }
+    /* Android's back button opens and closes the in-game menu. */
+    if (event.type == SDL_KEYDOWN && event.key.repeat == 0 &&
+        event.key.keysym.scancode == SDL_SCANCODE_AC_BACK) {
+      Dkc3DesktopOverlayToggle(host->overlay);
+      continue;
+    }
+    if (event.type == SDL_CONTROLLERBUTTONDOWN) SnesTouchSetVisible(false);
+    if (!Dkc3DesktopOverlayIsOpen(host->overlay) &&
+        SnesTouchHandleEvent(&event))
+      continue;
+#endif
 #ifdef _WIN32
     unsigned menu_command = Dkc3WindowsMenuEvent(host->menu, &event);
     if (menu_command) { host->menu_command = menu_command; continue; }
@@ -513,6 +538,14 @@ static SdlControls ReadControls(SdlHost *host) {
       host->assist_key_bind, host->assist_pad_bind, IsSdlScancodePressed,
       (void *)keys, gamepads, gamepad_count, 30);
   uint32_t menu_buttons = gamepad_count ? gamepads[0].buttons : 0;
+#ifdef __ANDROID__
+  /* The touch pad plays as player 1; Select + Start opens the menu as the
+   * Back + Start chord does on a controller. */
+  uint32_t touch = SnesTouchButtons() & 0xFFFu;
+  controls.controller |= touch;
+  if ((touch & 0xCu) == 0xCu)
+    menu_buttons |= kDkc3GamepadStart | kDkc3GamepadBack;
+#endif
   Dkc3DesktopOverlaySetGamepad(
       host->overlay, gamepad_count ? &gamepads[0] : NULL);
   bool menu_chord =
@@ -1052,6 +1085,7 @@ static int RunGame(const char *rom_path,
     if (EnsureSaveDirectory()) RtlReadSram();
     else sram_enabled = false;
   }
+  host.sram_enabled = sram_enabled;
   if (!Dkc3DesktopColorFilterInit(&host.color_filter, screen_filter)) {
     free(rom);
 #ifdef __APPLE__
@@ -1848,6 +1882,42 @@ static int RunGame(const char *rom_path,
   return completed ? 0 : 5;
 }
 
+#ifdef __ANDROID__
+/* Runs from the app's private folder (saves, settings, diagnostics) and
+ * copies the ROM the APK was built with out of its assets the first time. */
+static bool AndroidPrepare(char *rom_path, size_t capacity) {
+  const char *home = SDL_AndroidGetInternalStoragePath();
+  if (!home || chdir(home) != 0) {
+    SDL_Log("DKC3: no private storage folder: %s", SDL_GetError());
+    return false;
+  }
+  (void)snprintf(rom_path, capacity, "%s/rom.sfc", home);
+  SDL_RWops *existing = SDL_RWFromFile(rom_path, "rb");
+  if (existing) {
+    SDL_RWclose(existing);
+    return true;
+  }
+  SDL_RWops *asset = SDL_RWFromFile("rom.sfc", "rb");
+  if (!asset) {
+    SDL_Log("DKC3: the APK holds no ROM: %s", SDL_GetError());
+    return false;
+  }
+  char partial[kPathCapacity];
+  (void)snprintf(partial, sizeof partial, "%s.part", rom_path);
+  SDL_RWops *out = SDL_RWFromFile(partial, "wb");
+  bool ok = out != NULL;
+  uint8_t buffer[65536];
+  size_t read;
+  while (ok && (read = SDL_RWread(asset, buffer, 1, sizeof buffer)) > 0)
+    ok = SDL_RWwrite(out, buffer, 1, read) == read;
+  SDL_RWclose(asset);
+  if (out) ok = SDL_RWclose(out) == 0 && ok;
+  ok = ok && rename(partial, rom_path) == 0;
+  if (!ok) SDL_Log("DKC3: could not copy the ROM out of the APK");
+  return ok;
+}
+#endif
+
 int main(int argc, char **argv) {
   SDL_SetMainReady();
   bool force_launcher = false;
@@ -1875,6 +1945,8 @@ int main(int argc, char **argv) {
     return 2;
   }
   Dkc3LauncherSetAssetsPath(assets_path);
+#elif defined(__ANDROID__)
+  if (!AndroidPrepare(rom_path, sizeof rom_path)) return 2;
 #else
   (void)snesrecomp_anchor_to_exe_dir();
 #endif
@@ -1888,6 +1960,10 @@ int main(int argc, char **argv) {
     (void)Dkc3LauncherReadRomCache(rom_path, sizeof rom_path);
   bool suppress_launcher = EnvironmentEnabled("SNESRECOMP_NO_LAUNCHER") ||
                            EnvironmentEnabled("DKC3_DESKTOP_TEST_HIDDEN");
+#ifdef __ANDROID__
+  /* The APK carries its ROM and its settings: no launcher on the phone. */
+  suppress_launcher = true;
+#endif
   bool show_launcher = !suppress_launcher &&
       (force_launcher || !settings.skip_launcher || !rom_path[0]);
   if (show_launcher) {
@@ -1914,3 +1990,12 @@ int main(int argc, char **argv) {
   (void)Dkc3LauncherSettingsSave(&settings);
   return result;
 }
+
+#ifdef __ANDROID__
+/* SDL's Java activity calls SDL_main in libmain.so. The process outlives
+ * the activity, so leave it whole rather than reuse half-torn-down state. */
+__attribute__((visibility("default"))) int SDL_main(int argc, char *argv[]) {
+  int result = main(argc, argv);
+  exit(result);
+}
+#endif
