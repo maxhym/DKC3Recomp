@@ -83,6 +83,12 @@ if(DKC3_BUILD_SNESRECOMP)
             message(FATAL_ERROR
                 "SDL2 was not found. Install SDL2 or configure with DKC3_FETCH_SDL2=ON")
         endif()
+        if(APPLE)
+            # SDL enables Objective-C in its own directory; enable it here
+            # first or the macOS host's .m sources lose the language's rules
+            # at generation (CMAKE_OBJC_COMPILE_OBJECT unset).
+            enable_language(OBJC)
+        endif()
         include(FetchContent)
         set(SDL2_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
         set(SDL_TEST OFF CACHE BOOL "" FORCE)
